@@ -75,3 +75,19 @@ button:focus, input:focus { outline: 3px solid var(--focus); outline-offset: 2px
 .diagnostics summary { cursor: pointer; padding: 11px 12px; color: #b9c8d9; font-weight: 600; }
 .diagnostics pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 190px; overflow: auto; margin: 0; padding: 0 12px 12px; color: #d7e2ee; font: 11px/1.5 monospace; }
 .action-button:disabled { opacity: .4; cursor: default; }
+
+/* Stops the browser following the end of the list as more rows are added. */
+html, body, .channel-list { overflow-anchor: none; }
+
+/* Three-column screens: the page stays put; categories and channels scroll on their own. */
+@media (min-width: 901px) {
+  html, body { height: 100%; overflow: hidden; }
+  .app { height: 100vh; }
+  .layout { grid-template-rows: minmax(0, 1fr); }
+  .search-wrap, .category, .channel { flex-shrink: 0; }
+  .categories, .channel-list { flex: 1 1 0; min-height: 0; overscroll-behavior: contain; }
+  .player-panel { overflow: hidden; }
+  .player-head, .video-wrap, .player-controls { flex-shrink: 0; }
+  .diagnostics { min-height: 0; overflow-y: auto; }
+  .diagnostics pre { max-height: none; }
+}

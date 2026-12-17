@@ -89,3 +89,12 @@ When a channel fails:
 For HLS.js playback, diagnostics include the HLS error type, detail, fatal flag, and HTTP status when the browser exposes one. For native playback, diagnostics include the browser MediaError code, `networkState`, and `readyState`.
 
 Important: browsers deliberately hide some cross-origin/network details. A diagnostic may say that the source is unsupported or the request failed without exposing the server's exact response. This app does not bypass CORS, authentication, geo-restrictions, or broadcaster access controls.
+
+## Self-host on an old Android phone
+
+1. Install Termux and Termux:Boot from F-Droid, and open each once.
+2. In Termux: `pkg install nginx openssh rsync curl cronie termux-services`, add your public key to `~/.ssh/authorized_keys`, then run `sshd`.
+3. On the laptop: `server/deploy.sh <phone-ip>` (uses `~/.ssh/iptv_phone`; set `IPTV_KEY` for another key).
+4. Open `http://<phone-ip>:8080/` on the TV.
+
+The phone caches the playlist every 6 hours. If the local copy is missing, the app loads the public playlist. Reserve the phone's IP address on your router so it does not change.

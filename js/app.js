@@ -1,6 +1,7 @@
 (function () {
   "use strict";
-  const PLAYLIST_URL = "https://iptv-org.github.io/iptv/index.m3u";
+  // Local copy first (cached by the phone server), then the public playlist.
+  const PLAYLIST_URLS = ["playlist/index.m3u", "https://iptv-org.github.io/iptv/index.m3u"];
   const els = {
     status: document.getElementById("status"),
     categories: document.getElementById("categories"),
@@ -31,15 +32,28 @@
     }[ch]));
   }
 
+  async function fetchChannels() {
+    let lastError;
+    for (const url of PLAYLIST_URLS) {
+      try {
+        const response = await fetch(url, { cache: "no-store" });
+        if (!response.ok) throw new Error("Playlist request failed: HTTP " + response.status);
+        const parsed = M3UParser.parseM3U(await response.text());
+        if (!parsed.length) throw new Error("No valid HTTP stream entries were found.");
+        return parsed;
+      } catch (error) {
+        console.warn("Playlist source failed:", url, error);
+        lastError = error;
+      }
+    }
+    throw lastError;
+  }
+
   async function loadPlaylist() {
     setStatus("Loading playlist…");
     els.channelList.innerHTML = '<div class="empty-state">Downloading the iptv-org playlist…</div>';
     try {
-      const response = await fetch(PLAYLIST_URL, { cache: "no-store" });
-      if (!response.ok) throw new Error("Playlist request failed: HTTP " + response.status);
-      const text = await response.text();
-      channels = M3UParser.parseM3U(text);
-      if (!channels.length) throw new Error("No valid HTTP stream entries were found.");
+      channels = await fetchChannels();
       buildCategories();
       applyFilters();
       setStatus(channels.length.toLocaleString() + " channels loaded");
@@ -103,8 +117,31 @@
       els.channelList.innerHTML = '<div class="empty-state">No channels match your search.</div>';
       return;
     }
+    renderedCount = 0;
+    selectedNode = null;
+    els.channelList.replaceChildren(listEnd);
+    els.channelList.scrollTop = 0;
+    renderMore(selectedIndex + 1);
+    updateSelectedStyle();
+    if (selectedNode && selectedNode.scrollIntoView) selectedNode.scrollIntoView({ block: "nearest" });
+  }
+
+  // Rows are added in batches as the list is scrolled: thousands at once stall a TV browser.
+  const ROW_BATCH = 60;
+  let renderedCount = 0;
+  let selectedNode = null;
+  const listEnd = document.createElement("div");
+  listEnd.style.cssText = "flex:0 0 1px";
+  const listObserver = new IntersectionObserver(entries => {
+    if (entries.some(entry => entry.isIntersecting)) renderMore(renderedCount + 1);
+  }, { rootMargin: "400px" });
+
+  function renderMore(minimum) {
+    if (renderedCount >= filtered.length) return;
+    const end = Math.min(filtered.length, Math.max(minimum, renderedCount) + ROW_BATCH);
     const fragment = document.createDocumentFragment();
-    filtered.forEach((channel, index) => {
+    for (let index = renderedCount; index < end; index++) {
+      const channel = filtered[index];
       const button = document.createElement("button");
       button.className = "channel" + (index === selectedIndex ? " selected" : "");
       button.type = "button";
@@ -119,18 +156,24 @@
       button.addEventListener("mouseenter", () => { selectedIndex = index; updateSelectedStyle(); });
       button.addEventListener("click", () => playChannel(channel));
       fragment.appendChild(button);
-    });
-    els.channelList.replaceChildren(fragment);
-    updateSelectedStyle();
-    const selected = els.channelList.children[selectedIndex];
-    if (selected && selected.scrollIntoView) selected.scrollIntoView({ block: "nearest" });
+    }
+    renderedCount = end;
+    els.channelList.insertBefore(fragment, listEnd);
+    // Re-observing reports again if the end of the list is still in view.
+    listObserver.unobserve(listEnd);
+    listObserver.observe(listEnd);
   }
 
   function updateSelectedStyle() {
-    [...els.channelList.children].forEach((node, index) => {
-      node.classList.toggle("selected", index === selectedIndex);
-      node.setAttribute("aria-selected", index === selectedIndex ? "true" : "false");
-    });
+    if (selectedNode) {
+      selectedNode.classList.remove("selected");
+      selectedNode.setAttribute("aria-selected", "false");
+    }
+    selectedNode = selectedIndex < renderedCount ? els.channelList.children[selectedIndex] : null;
+    if (selectedNode) {
+      selectedNode.classList.add("selected");
+      selectedNode.setAttribute("aria-selected", "true");
+    }
   }
 
   let playbackTimer = null;
@@ -231,7 +274,7 @@
     playbackTimer = setTimeout(() => {
       if (attempt !== playbackAttempt || !currentChannel) return;
       failPlayback("Timed out – stream did not start", [
-        "Playback timeout: no 'playing' event was received within 25 seconds.",
+        "Playback timeout: no 'playing' event was received within 60 seconds.",
         "Channel: " + channel.name,
         "Format: " + (isHls ? "HLS (.m3u8)" : "Direct/unknown"),
         "Video networkState: " + els.video.networkState,
@@ -239,19 +282,25 @@
         "Possible causes: stream server not responding, CORS/network restriction, unsupported format, or stream unavailable.",
         "URL: " + url
       ]);
-    }, 25000);
+    }, 60000);
 
     try {
       if (canUseHlsJs) {
         hls = new Hls({
-          enableWorker: false,
+          enableWorker: true,
           lowLatencyMode: false,
+          // Start on the smallest quality so video appears quickly, then step up.
+          startLevel: 0,
+          capLevelToPlayerSize: true,
+          maxBufferLength: 60,
+          maxBufferSize: 30 * 1000 * 1000,
+          backBufferLength: 15,
           manifestLoadingTimeOut: 15000,
           levelLoadingTimeOut: 15000,
-          fragLoadingTimeOut: 20000,
-          manifestLoadingMaxRetry: 1,
-          levelLoadingMaxRetry: 1,
-          fragLoadingMaxRetry: 1
+          fragLoadingTimeOut: 60000,
+          manifestLoadingMaxRetry: 2,
+          levelLoadingMaxRetry: 4,
+          fragLoadingMaxRetry: 4
         });
 
         hls.on(Hls.Events.MANIFEST_LOADING, () => {
@@ -315,9 +364,9 @@
   function moveSelection(delta) {
     if (!filtered.length) return;
     selectedIndex = Math.max(0, Math.min(filtered.length - 1, selectedIndex + delta));
+    if (selectedIndex >= renderedCount) renderMore(selectedIndex + 1);
     updateSelectedStyle();
-    const selected = els.channelList.children[selectedIndex];
-    if (selected) selected.scrollIntoView({ block: "nearest" });
+    if (selectedNode) selectedNode.scrollIntoView({ block: "nearest" });
   }
 
   document.addEventListener("keydown", event => {
@@ -370,10 +419,12 @@
       "Playback started successfully.",
       "Channel: " + (currentChannel ? currentChannel.name : "unknown"),
       "Current time: " + els.video.currentTime.toFixed(1) + " seconds",
+      hls ? "Measured speed: " + (hls.bandwidthEstimate / 1e6).toFixed(1) + " Mbps" : "",
+      hls ? "Qualities offered: " + hls.levels.map(l => (l.height || "?") + "p").join(", ") : "",
       "Video dimensions: " + els.video.videoWidth + " × " + els.video.videoHeight,
       "Network state: " + els.video.networkState,
       "Ready state: " + els.video.readyState
-    ]);
+    ].filter(Boolean));
   });
   els.video.addEventListener("waiting", () => { els.streamState.textContent = "Buffering…"; });
   els.video.addEventListener("error", () => {

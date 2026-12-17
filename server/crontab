@@ -1,0 +1,1 @@
+0 */6 * * * $HOME/iptv-server/refresh.sh >> $HOME/iptv-server/refresh.log 2>&1
