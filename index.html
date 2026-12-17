@@ -60,8 +60,13 @@
         </div>
         <div class="player-controls">
           <button id="fullscreenBtn" class="action-button" type="button">⛶ Full screen</button>
+          <button id="retryBtn" class="action-button" type="button" disabled>↻ Retry</button>
           <span id="streamState" class="stream-state">No stream selected</span>
         </div>
+        <details id="diagnostics" class="diagnostics">
+          <summary>Playback diagnostics</summary>
+          <pre id="diagnosticText">Select a channel to see playback details.</pre>
+        </details>
       </section>
     </main>
     <footer class="footer">

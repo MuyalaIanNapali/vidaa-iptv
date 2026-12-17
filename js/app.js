@@ -133,7 +133,54 @@
     });
   }
 
+  let playbackTimer = null;
+  let playbackAttempt = 0;
+
+  const diagnosticText = document.getElementById("diagnosticText");
+  const retryButton = document.getElementById("retryBtn");
+
+  function setDiagnostic(lines) {
+    if (diagnosticText) diagnosticText.textContent = lines.join("\n");
+  }
+
+  function clearPlaybackTimer() {
+    if (playbackTimer) {
+      clearTimeout(playbackTimer);
+      playbackTimer = null;
+    }
+  }
+
+  function mediaErrorDescription(error) {
+    if (!error) return "No MediaError reported by the browser.";
+    const names = {
+      1: "MEDIA_ERR_ABORTED – playback was aborted.",
+      2: "MEDIA_ERR_NETWORK – network error while fetching media.",
+      3: "MEDIA_ERR_DECODE – media could not be decoded.",
+      4: "MEDIA_ERR_SRC_NOT_SUPPORTED – source or media format is unsupported."
+    };
+    return (names[error.code] || "Unknown media error.") +
+      " Code: " + error.code +
+      (error.message ? " Message: " + error.message : "");
+  }
+
+  function describeHlsError(data) {
+    const response = data && data.response ? data.response : {};
+    const details = [
+      "HLS.js error",
+      "Type: " + (data.type || "unknown"),
+      "Details: " + (data.details || "unknown"),
+      "Fatal: " + Boolean(data.fatal),
+      response.code ? "HTTP status: " + response.code : "HTTP status: not supplied",
+      data.reason ? "Reason: " + data.reason : "",
+      data.url ? "URL: " + data.url : "",
+      data.error && data.error.message ? "Message: " + data.error.message : ""
+    ].filter(Boolean);
+    return details;
+  }
+
   function stopPlayback() {
+    clearPlaybackTimer();
+    playbackAttempt++;
     if (hls) { hls.destroy(); hls = null; }
     els.video.pause();
     els.video.removeAttribute("src");
@@ -142,47 +189,126 @@
     els.playingTitle.textContent = "Select a channel";
     els.streamState.textContent = "No stream selected";
     els.playerMessage.classList.remove("hidden");
+    retryButton.disabled = true;
+    setDiagnostic(["No channel selected."]);
+  }
+
+  function failPlayback(message, details) {
+    clearPlaybackTimer();
+    els.streamState.textContent = message;
+    els.playerMessage.classList.remove("hidden");
+    retryButton.disabled = !currentChannel;
+    setDiagnostic(details);
   }
 
   async function playChannel(channel) {
     currentChannel = channel;
+    const attempt = ++playbackAttempt;
+    clearPlaybackTimer();
     els.playingTitle.textContent = channel.name;
     els.streamState.textContent = "Connecting…";
     els.playerMessage.classList.add("hidden");
+    retryButton.disabled = false;
+
     if (hls) { hls.destroy(); hls = null; }
     els.video.pause();
     els.video.removeAttribute("src");
     els.video.load();
 
     const url = channel.url;
-    const isHls = /\.m3u8($|[?#])/i.test(url) || /m3u8/i.test(url);
+    const isHls = /\.m3u8(?:$|[?#])/i.test(url) || /m3u8/i.test(url);
+    const canUseHlsJs = isHls && window.Hls && Hls.isSupported();
+
+    setDiagnostic([
+      "Channel: " + channel.name,
+      "Group: " + channel.group,
+      "Detected URL format: " + (isHls ? "HLS (.m3u8)" : "Direct/unknown media URL"),
+      "Playback path: " + (canUseHlsJs ? "HLS.js (Media Source Extensions)" : "Native HTML5 video"),
+      "URL: " + url,
+      "Waiting for playback…"
+    ]);
+
+    playbackTimer = setTimeout(() => {
+      if (attempt !== playbackAttempt || !currentChannel) return;
+      failPlayback("Timed out – stream did not start", [
+        "Playback timeout: no 'playing' event was received within 25 seconds.",
+        "Channel: " + channel.name,
+        "Format: " + (isHls ? "HLS (.m3u8)" : "Direct/unknown"),
+        "Video networkState: " + els.video.networkState,
+        "Video readyState: " + els.video.readyState,
+        "Possible causes: stream server not responding, CORS/network restriction, unsupported format, or stream unavailable.",
+        "URL: " + url
+      ]);
+    }, 25000);
 
     try {
-      if (isHls && window.Hls && Hls.isSupported()) {
-        hls = new Hls({ enableWorker: false, lowLatencyMode: false });
-        hls.loadSource(url);
-        hls.attachMedia(els.video);
+      if (canUseHlsJs) {
+        hls = new Hls({
+          enableWorker: false,
+          lowLatencyMode: false,
+          manifestLoadingTimeOut: 15000,
+          levelLoadingTimeOut: 15000,
+          fragLoadingTimeOut: 20000,
+          manifestLoadingMaxRetry: 1,
+          levelLoadingMaxRetry: 1,
+          fragLoadingMaxRetry: 1
+        });
+
+        hls.on(Hls.Events.MANIFEST_LOADING, () => {
+          if (attempt === playbackAttempt) els.streamState.textContent = "Loading HLS manifest…";
+        });
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          els.streamState.textContent = "Playing";
-          els.video.play().catch(() => { els.streamState.textContent = "Press Play to start"; });
+          if (attempt !== playbackAttempt) return;
+          els.streamState.textContent = "Manifest loaded – starting video…";
+          els.video.play().catch(error => {
+            if (attempt !== playbackAttempt) return;
+            failPlayback("Tap Play to start", [
+              "The HLS manifest loaded, but the browser did not start playback.",
+              "Play() error: " + (error.message || error.name || String(error)),
+              "This may be an autoplay restriction. Use the video Play control."
+            ]);
+          });
         });
         hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (data.fatal) els.streamState.textContent = "Stream error – try another channel";
+          if (attempt !== playbackAttempt) return;
+          const details = describeHlsError(data);
+          console.warn("HLS playback error:", data);
+          if (data.fatal) {
+            failPlayback("Stream error: " + (data.details || data.type || "HLS failure"), details);
+          } else {
+            setDiagnostic(details.concat(["Non-fatal HLS warning; playback may recover."]));
+          }
         });
+
+        hls.loadSource(url);
+        hls.attachMedia(els.video);
       } else {
-        // Native HLS or direct media playback (preferred on many TV browsers).
+        // Native HLS or direct file playback. Browser/TV decides supported formats.
         els.video.src = url;
-        const result = els.video.play();
-        if (result && result.catch) result.catch(() => {
-          els.streamState.textContent = "Press Play; stream may be unsupported";
-        });
+        els.video.load();
+        const playResult = els.video.play();
+        if (playResult && typeof playResult.catch === "function") {
+          playResult.catch(error => {
+            if (attempt !== playbackAttempt) return;
+            els.streamState.textContent = "Playback needs user action or is unsupported";
+            setDiagnostic([
+              "Native HTML5 playback did not start.",
+              "Play() error: " + (error.message || error.name || String(error)),
+              "Video networkState: " + els.video.networkState,
+              "Video readyState: " + els.video.readyState,
+              "URL: " + url
+            ]);
+          });
+        }
         els.streamState.textContent = "Loading stream…";
       }
       els.playerPanel.scrollIntoView({ block: "nearest", behavior: "smooth" });
     } catch (error) {
       console.error(error);
-      els.streamState.textContent = "Unable to play this stream";
-      els.playerMessage.classList.remove("hidden");
+      failPlayback("Unable to start playback", [
+        "JavaScript exception: " + (error.message || String(error)),
+        "URL: " + url
+      ]);
     }
   }
 
@@ -233,10 +359,34 @@
   document.getElementById("reloadBtn").addEventListener("click", loadPlaylist);
   document.getElementById("fullscreenBtn").addEventListener("click", toggleFullscreen);
   document.getElementById("closePlayerBtn").addEventListener("click", stopPlayback);
-  els.video.addEventListener("playing", () => { els.streamState.textContent = "Playing"; });
+  retryButton.addEventListener("click", () => {
+    if (currentChannel) playChannel(currentChannel);
+  });
+  els.video.addEventListener("playing", () => {
+    clearPlaybackTimer();
+    els.streamState.textContent = "Playing";
+    retryButton.disabled = false;
+    setDiagnostic([
+      "Playback started successfully.",
+      "Channel: " + (currentChannel ? currentChannel.name : "unknown"),
+      "Current time: " + els.video.currentTime.toFixed(1) + " seconds",
+      "Video dimensions: " + els.video.videoWidth + " × " + els.video.videoHeight,
+      "Network state: " + els.video.networkState,
+      "Ready state: " + els.video.readyState
+    ]);
+  });
   els.video.addEventListener("waiting", () => { els.streamState.textContent = "Buffering…"; });
   els.video.addEventListener("error", () => {
-    if (currentChannel) els.streamState.textContent = "Playback failed – stream may be offline or unsupported";
+    if (!currentChannel) return;
+    const error = els.video.error;
+    failPlayback("Native video error", [
+      "Browser video error: " + mediaErrorDescription(error),
+      "Video networkState: " + els.video.networkState,
+      "Video readyState: " + els.video.readyState,
+      "Channel: " + currentChannel.name,
+      "URL: " + currentChannel.url,
+      "Note: browsers often hide the underlying HTTP/CORS reason from JavaScript."
+    ]);
   });
 
   loadPlaylist();

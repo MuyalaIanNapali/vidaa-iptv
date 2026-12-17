@@ -75,3 +75,17 @@ If the TV has no browser or the browser cannot run this page, this GitHub Pages 
 ## Customisation
 
 The playlist URL is defined at the top of `js/app.js` as `PLAYLIST_URL`. Replace it with another M3U URL only if you have permission to use that playlist.
+
+
+## V2 playback diagnostics
+
+This version adds a **Playback diagnostics** panel below the player and a Retry button.
+
+When a channel fails:
+1. Open **Playback diagnostics** below the video.
+2. Copy the full diagnostic text (or take a screenshot).
+3. Share it when reporting a failed channel.
+
+For HLS.js playback, diagnostics include the HLS error type, detail, fatal flag, and HTTP status when the browser exposes one. For native playback, diagnostics include the browser MediaError code, `networkState`, and `readyState`.
+
+Important: browsers deliberately hide some cross-origin/network details. A diagnostic may say that the source is unsupported or the request failed without exposing the server's exact response. This app does not bypass CORS, authentication, geo-restrictions, or broadcaster access controls.

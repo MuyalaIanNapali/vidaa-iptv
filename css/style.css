@@ -69,3 +69,9 @@ button:focus, input:focus { outline: 3px solid var(--focus); outline-offset: 2px
   .player-panel { padding: 16px; }
   .footer { flex-direction: column; }
 }
+
+
+.diagnostics { margin-top: 15px; border: 1px solid var(--line); border-radius: 8px; background: #111a26; color: var(--muted); font-size: 12px; }
+.diagnostics summary { cursor: pointer; padding: 11px 12px; color: #b9c8d9; font-weight: 600; }
+.diagnostics pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 190px; overflow: auto; margin: 0; padding: 0 12px 12px; color: #d7e2ee; font: 11px/1.5 monospace; }
+.action-button:disabled { opacity: .4; cursor: default; }
