@@ -2,6 +2,12 @@
   "use strict";
   // Local copy first (cached by the phone server), then the public playlist.
   const PLAYLIST_URLS = ["playlist/index.m3u", "https://iptv-org.github.io/iptv/index.m3u"];
+  // Seconds of video that must be downloaded before it is shown (and after a stall).
+  const START_BUFFER = 10;
+  // How far behind live to sit, so there is room to download ahead of playback.
+  const LIVE_DELAY = 30;
+  // Start anyway after this long, so a very slow channel doesn't wait forever.
+  const MAX_BUFFER_WAIT = 45000;
   const els = {
     status: document.getElementById("status"),
     categories: document.getElementById("categories"),
@@ -186,6 +192,72 @@
     if (diagnosticText) diagnosticText.textContent = lines.join("\n");
   }
 
+  let gateTimer = null;
+  let gating = false;
+  let hasStarted = false;
+
+  // The downloaded stretch of video at the play position (allowing a tiny gap just ahead).
+  function nextBufferedRange() {
+    const v = els.video, t = v.currentTime, b = v.buffered;
+    for (let i = 0; i < b.length; i++) {
+      if (b.start(i) <= t + 1 && b.end(i) > t) return { start: Math.max(t, b.start(i)), end: b.end(i) };
+    }
+    return null;
+  }
+
+  // Seconds of continuous video downloaded ahead of where playback will continue.
+  function bufferedAhead() {
+    const range = nextBufferedRange();
+    return range ? range.end - range.start : 0;
+  }
+
+  function stopGate() {
+    if (gateTimer) { clearInterval(gateTimer); gateTimer = null; }
+    gating = false;
+  }
+
+  function startPlay(attempt) {
+    const playResult = els.video.play();
+    if (playResult && typeof playResult.catch === "function") {
+      playResult.catch(error => {
+        if (attempt !== playbackAttempt || (error && error.name === "AbortError")) return;
+        failPlayback("Tap Play to start", [
+          "The stream loaded, but the browser did not start playback.",
+          "Play() error: " + (error.message || error.name || String(error)),
+          "This may be an autoplay restriction. Use the video Play control."
+        ]);
+      });
+    }
+  }
+
+  // Hold the video paused until START_BUFFER seconds are downloaded, then play.
+  function waitForBuffer(attempt, label) {
+    stopGate();
+    gating = true;
+    els.video.pause();
+    const startedAt = Date.now();
+    const check = () => {
+      if (attempt !== playbackAttempt) { stopGate(); return; }
+      const v = els.video;
+      const ahead = bufferedAhead();
+      const b = v.buffered;
+      // Recorded (non-live) video that is fully downloaded can start with less.
+      const live = hls ? hls.levels.some(l => l.details && l.details.live) : !isFinite(v.duration);
+      const atEnd = !live && isFinite(v.duration) && b.length > 0 && b.end(b.length - 1) >= v.duration - 0.5;
+      if (ahead >= START_BUFFER || (atEnd && ahead > 0) || Date.now() - startedAt >= MAX_BUFFER_WAIT) {
+        stopGate();
+        // Move to the downloaded video if the play position is before it.
+        const range = nextBufferedRange();
+        if (range && range.start > v.currentTime) v.currentTime = range.start + 0.05;
+        startPlay(attempt);
+        return;
+      }
+      els.streamState.textContent = label + " " + Math.floor(ahead) + " / " + START_BUFFER + " s…";
+    };
+    gateTimer = setInterval(check, 250);
+    check();
+  }
+
   function clearPlaybackTimer() {
     if (playbackTimer) {
       clearTimeout(playbackTimer);
@@ -223,6 +295,7 @@
 
   function stopPlayback() {
     clearPlaybackTimer();
+    stopGate();
     playbackAttempt++;
     if (hls) { hls.destroy(); hls = null; }
     els.video.pause();
@@ -248,6 +321,8 @@
     currentChannel = channel;
     const attempt = ++playbackAttempt;
     clearPlaybackTimer();
+    stopGate();
+    hasStarted = false;
     els.playingTitle.textContent = channel.name;
     els.streamState.textContent = "Connecting…";
     els.playerMessage.classList.add("hidden");
@@ -292,7 +367,17 @@
           // Start on the smallest quality so video appears quickly, then step up.
           startLevel: 0,
           capLevelToPlayerSize: true,
+          // Sit behind live so there is video to download ahead, and never
+          // speed up or jump forward to catch up (that would use up the reserve).
+          liveSyncDuration: LIVE_DELAY,
+          liveMaxLatencyDuration: LIVE_DELAY * 4,
+          maxLiveSyncPlaybackRate: 1,
+          // Keep downloading ahead while playing.
           maxBufferLength: 60,
+          maxMaxBufferLength: 90,
+          // Pick qualities the connection can sustain with room to spare.
+          abrBandWidthFactor: 0.7,
+          abrBandWidthUpFactor: 0.5,
           maxBufferSize: 30 * 1000 * 1000,
           backBufferLength: 15,
           manifestLoadingTimeOut: 15000,
@@ -308,20 +393,27 @@
         });
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           if (attempt !== playbackAttempt) return;
-          els.streamState.textContent = "Manifest loaded – starting video…";
-          els.video.play().catch(error => {
-            if (attempt !== playbackAttempt) return;
-            failPlayback("Tap Play to start", [
-              "The HLS manifest loaded, but the browser did not start playback.",
-              "Play() error: " + (error.message || error.name || String(error)),
-              "This may be an autoplay restriction. Use the video Play control."
-            ]);
-          });
+          waitForBuffer(attempt, "Buffering");
+        });
+        let networkRetries = 0;
+        hls.on(Hls.Events.FRAG_LOADED, () => {
+          if (networkRetries && attempt === playbackAttempt) {
+            networkRetries = 0;
+            els.streamState.textContent = gating ? els.streamState.textContent : "Playing";
+          }
         });
         hls.on(Hls.Events.ERROR, (_event, data) => {
           if (attempt !== playbackAttempt) return;
           const details = describeHlsError(data);
           console.warn("HLS playback error:", data);
+          // Internet dropped: keep playing the reserve and keep retrying instead of giving up.
+          if (data.fatal && data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 40) {
+            networkRetries++;
+            els.streamState.textContent = "Connection lost – retrying (" + networkRetries + ")…";
+            setDiagnostic(details.concat(["Network error; retrying in 3 s while buffered video plays."]));
+            setTimeout(() => { if (attempt === playbackAttempt && hls) hls.startLoad(els.video.currentTime); }, 3000);
+            return;
+          }
           if (data.fatal) {
             failPlayback("Stream error: " + (data.details || data.type || "HLS failure"), details);
           } else {
@@ -333,23 +425,10 @@
         hls.attachMedia(els.video);
       } else {
         // Native HLS or direct file playback. Browser/TV decides supported formats.
+        els.video.preload = "auto";
         els.video.src = url;
         els.video.load();
-        const playResult = els.video.play();
-        if (playResult && typeof playResult.catch === "function") {
-          playResult.catch(error => {
-            if (attempt !== playbackAttempt) return;
-            els.streamState.textContent = "Playback needs user action or is unsupported";
-            setDiagnostic([
-              "Native HTML5 playback did not start.",
-              "Play() error: " + (error.message || error.name || String(error)),
-              "Video networkState: " + els.video.networkState,
-              "Video readyState: " + els.video.readyState,
-              "URL: " + url
-            ]);
-          });
-        }
-        els.streamState.textContent = "Loading stream…";
+        waitForBuffer(attempt, "Buffering");
       }
       els.playerPanel.scrollIntoView({ block: "nearest", behavior: "smooth" });
     } catch (error) {
@@ -413,12 +492,15 @@
   });
   els.video.addEventListener("playing", () => {
     clearPlaybackTimer();
+    stopGate();
+    hasStarted = true;
     els.streamState.textContent = "Playing";
     retryButton.disabled = false;
     setDiagnostic([
       "Playback started successfully.",
       "Channel: " + (currentChannel ? currentChannel.name : "unknown"),
       "Current time: " + els.video.currentTime.toFixed(1) + " seconds",
+      "Buffered ahead: " + bufferedAhead().toFixed(1) + " seconds",
       hls ? "Measured speed: " + (hls.bandwidthEstimate / 1e6).toFixed(1) + " Mbps" : "",
       hls ? "Qualities offered: " + hls.levels.map(l => (l.height || "?") + "p").join(", ") : "",
       "Video dimensions: " + els.video.videoWidth + " × " + els.video.videoHeight,
@@ -426,7 +508,11 @@
       "Ready state: " + els.video.readyState
     ].filter(Boolean));
   });
-  els.video.addEventListener("waiting", () => { els.streamState.textContent = "Buffering…"; });
+  // Ran out of video: refill the reserve before resuming instead of stuttering.
+  els.video.addEventListener("waiting", () => {
+    if (currentChannel && hasStarted && !gating) waitForBuffer(playbackAttempt, "Rebuffering");
+    else if (!gating) els.streamState.textContent = "Buffering…";
+  });
   els.video.addEventListener("error", () => {
     if (!currentChannel) return;
     const error = els.video.error;
